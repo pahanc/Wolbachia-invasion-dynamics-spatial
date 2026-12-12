@@ -18,6 +18,15 @@
 //     cohort slots instead of 28, so a slot is reused about 130 days after its hatch date rather
 //     than 65. Any larvae still left in a slot when it is reused are counted and reported at the
 //     end of the run.
+//  3. (No change: fecundity is eggs per laying female per cohort, a definition rather than an error.)
+//  4. A cohort's emergence on the previous day is counted once, not twice, in the density used to
+//     set its development time.
+//  5. The development time == 1 special case now applies to low quality houses as presumably
+//     intended (the original tested habitat class 2 twice). With the current parameters the mean
+//     is never exactly 1, so this has no effect on results.
+//  6. Early in the run, the crowding average divides by the number of days available rather than
+//     by 21, and the end-of-run emergence adjustment uses floating-point division (never reached
+//     with hdate3.txt).
 //
 // Everything below describes v2, and applies to v3 except where the corrections above differ.
 //
@@ -43,13 +52,6 @@
 //    All of these give the same numbers as before; none changes the order of floating-point
 //    operations on any model quantity.
 //  * Robustness: missing or unreadable input files stop the run with a message.
-//
-// Behaviour of the original that is kept on purpose (see the NOTE comments in the code):
-//  * the mean development time == 1 special case tests habitat class 2 twice;
-//  * the exposure average used to fix a cohort's development time counts the previous day's
-//    emergence twice (the original array shift left element 0 in place);
-//  * integer division in the end-of-simulation emergence adjustment (never reached with
-//    hdate3.txt, whose last hatch date is after maxtime).
 //
 // Differences in output
 //  * nbrs.txt and nbrs_ne.txt list the same neighbours, in a different order within each line.
@@ -615,9 +617,11 @@ class Simulation {
       return sum / kLagDensAvg;
     }
     if (dens_lag >= 0 && d.t - lag > hdate_[0]) {
-      // the window starts before the first hatch date: average the days available
-      for (int j = d.t - hdate_[0] - 1; j >= lag; --j) sum += larval_density_.at(x, j);
-      return sum / kLagDensAvg;
+      // The window starts before the first hatch date: average the days available.
+      // FIX 6: divide by the number of those days (the original divided by kLagDensAvg).
+      int days = 0;
+      for (int j = d.t - hdate_[0] - 1; j >= lag; --j, ++days) sum += larval_density_.at(x, j);
+      return sum / days;
     }
     return 0;
   }
@@ -673,8 +677,8 @@ class Simulation {
 
     // For each past emergence day (e days ago), the density experienced up to the day before,
     // weighted by the number that emerged that day. exposure is a running sum over k_max..e+1.
-    // NOTE: emerged_ at lag 0 still holds yesterday's value (as in the original), so yesterday's
-    // emergence is counted at both e = 0 and e = 1.
+    // FIX 4: emerged_ at lag 0 starts each day at zero (the original left yesterday's value
+    // there, counting yesterday's emergence at both e = 0 and e = 1).
     double exposure = 0, weighted = 0, total_emerged = 0;
     int k = k_max;
     for (int e = e_max; e >= 0; --e) {
@@ -709,11 +713,12 @@ class Simulation {
 
     double shape = std::pow(mean / co.dt_sd, 2);
     double scale = mean / shape;
-    // NOTE: the original tests habitat class 2 in both branches of this special case, so the
-    // second (scale 0.8) wins and low quality habitat is unaffected. Possibly meant class 1.
-    if (mean == 1 && habitat == kHigh) {
+    // FIX 5: scale 0.2 for high quality houses and 0.8 for low quality ones. The original tested
+    // class 2 in both branches, so high quality houses got 0.8 and low quality ones nothing.
+    // (The mean is never exactly 1 with the current development parameters.)
+    if (mean == 1) {
       shape = 9.0;
-      scale = 0.8;
+      scale = habitat == kHigh ? 0.2 : 0.8;
     }
     if (!(age > kMinEmergAge && mean > 0 && mean < kMeanMax && shape > 0 && scale > 0 &&
           shape < 200 && scale < 200))
@@ -721,8 +726,10 @@ class Simulation {
 
     double prob = co.cdf(age - kMinEmergAge, shape, scale);
     const int last_hatch = hdate_.back();
-    // NOTE: integer division, as in the original (not reached while last_hatch >= kMaxTime).
-    if (t > last_hatch) prob *= std::sqrt((kMaxTime - last_hatch) / (kMaxTime - t + 1));
+    // FIX 6: floating-point division (the original divided integers). Not reached while
+    // last_hatch >= kMaxTime.
+    if (t > last_hatch)
+      prob *= std::sqrt(static_cast<double>(kMaxTime - last_hatch) / (kMaxTime - t + 1));
     return prob;
   }
 
@@ -851,8 +858,9 @@ class Simulation {
 
   void age_histories() {
     using N = History::NewDay;
-    for (History* h : {&ovi_, &ovi_w_, &ovi_rel_, &ovi_imm_, &ovi_w_imm_, &emerged_})
+    for (History* h : {&ovi_, &ovi_w_, &ovi_rel_, &ovi_imm_, &ovi_w_imm_})
       h->advance(N::kCopyYesterday);
+    emerged_.advance(N::kZero);  // FIX 4
     larval_density_.advance(N::kZero);
   }
 
