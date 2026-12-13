@@ -27,6 +27,15 @@
 //  6. Early in the run, the crowding average divides by the number of days available rather than
 //     by 21, and the end-of-run emergence adjustment uses floating-point division (never reached
 //     with hdate3.txt).
+//  7. The daily emergence probability is the gamma hazard computed directly from the current
+//     development-time distribution, (F(a) - F(a-1)) / (1 - F(a-1)). The original divided
+//     F(a) - F(a-1) by a running "not yet emerged" probability that drifted from 1 - F(a-1)
+//     whenever emergence was blocked or the distribution was re-estimated, so larvae that had
+//     missed their development days never emerged.
+//
+// Still open: the hazard is applied to yesterday's larvae but the emerging larvae are taken from
+// today's survivors, so the effective share of survivors emerging is hazard / larval survival.
+// A consistent order (survive then emerge, or emerge then survive) is a modelling choice.
 //
 // Everything below describes v2, and applies to v3 except where the corrections above differ.
 //
@@ -376,9 +385,14 @@ class History {
   std::vector<double> data_;
 };
 
-// Difference of gamma CDF values at x and x - 1. Keeps the last upper value so that on the next
-// day, if the parameters are unchanged, the lower value need not be recomputed.
-struct GammaCdfDiff {
+// Daily emergence hazard for a gamma-distributed development time T: the probability that
+// development ends on day x (x - 1 < T <= x) given that it has not ended by day x - 1,
+//   (F(x) - F(x-1)) / (1 - F(x-1)).
+// FIX 7: computed directly from the current distribution. The original divided F(x) - F(x-1) by a
+// running "not yet emerged" probability, which drifted from 1 - F(x-1) whenever emergence was
+// blocked (0.001 threshold, mean at its cap) or the distribution was re-estimated.
+// Keeps the last F(x) so that on the next day, if the parameters are unchanged, F(x-1) is reused.
+struct GammaHazard {
   double x = -1;
   double shape = std::numeric_limits<double>::quiet_NaN();
   double scale = std::numeric_limits<double>::quiet_NaN();
@@ -393,37 +407,24 @@ struct GammaCdfDiff {
     shape = shp;
     scale = scl;
     value = hi;
-    return hi - lo;
+    return (1 - lo) > 0 ? (hi - lo) / (1 - lo) : 1.0;  // past the whole distribution: all emerge
   }
 };
 
-// Applies one day's emergence to one strain of a cohort. Returns the number emerging and updates
-// the probability of not yet having emerged. `larvae_today` is yesterday's larvae after today's
-// survival, which is what the emerging larvae are taken from.
-double emerge_strain(double larvae_yesterday, double larvae_today, double prob, double& non_emerg) {
-  double n = larvae_yesterday * prob / non_emerg;
-  bool all_emerge = false;
+// Applies one day's emergence to one strain of a cohort and returns the number emerging.
+// The hazard is applied to yesterday's larvae; the emerging larvae are taken from
+// `larvae_today`, yesterday's larvae after today's survival.
+double emerge_strain(double larvae_yesterday, double larvae_today, double hazard) {
+  double n = larvae_yesterday * hazard;
   // FIX 1: cap at today's survivors (the original capped at yesterday's larvae, which let the
   // cohort go negative when its last larvae emerged).
-  if (n > larvae_today) {
-    n = larvae_today;
-    prob = 1;
-    all_emerge = true;
-  }
-  if (n < 0.001) {
-    n = 0;
-    prob = 0;
-    all_emerge = false;
-  }
-  if (prob < 0) prob = 0;
-  // A cohort whose last larvae have emerged has nothing left to emerge.
-  if (all_emerge) non_emerg = 0;
-  else non_emerg *= (1 - prob / non_emerg);
+  if (n > larvae_today) n = larvae_today;
+  if (n < 0.001) n = 0;
   return n;
 }
 
-// True when emerge_strain() would return 0 and leave non_emerg unchanged. Larval numbers are
-// never negative in v3, so that is exactly when no larvae are left.
+// True when emerge_strain() would return 0. Larval numbers are never negative in v3, so that is
+// exactly when no larvae are left.
 bool cannot_emerge(double larvae_yesterday) { return larvae_yesterday <= 0; }
 
 // Moves a fraction move_prob of the adults at every location, shared equally among its neighbours.
@@ -487,10 +488,9 @@ class Disperser {
 struct Cohort {
   double larvae_prev = 0, larvae = 0;      // yesterday, today
   double larvae_w_prev = 0, larvae_w = 0;
-  double non_emerg = 1, non_emerg_w = 1;   // probability of not having emerged yet
   double dt_mean = 999, dt_sd = 1;         // development-time distribution
   bool dt_fixed = false;                   // set once the cohort has started emerging
-  GammaCdfDiff cdf;
+  GammaHazard hazard;
 };
 
 class Simulation {
@@ -659,8 +659,6 @@ class Simulation {
     larvae_hatched_ += hatch + hatch_w;
     k.larvae = hatch;
     k.larvae_w = hatch_w;
-    k.non_emerg = 1;
-    k.non_emerg_w = 1;
     k.dt_mean = 0;
     k.dt_sd = 0;
     k.dt_fixed = false;
@@ -706,10 +704,10 @@ class Simulation {
     if (total_emerged > 0) co.dt_fixed = true;
   }
 
-  // Probability that a larva of the cohort emerges today (before conditioning on survival so far).
+  // Probability that a larva of the cohort still developing emerges today (the hazard).
   double emergence_prob(Cohort& co, int age, int t, int habitat) {
     const double mean = co.dt_mean;
-    if (mean == 0) return co.cdf(age - 4, 9.0, 0.2);
+    if (mean == 0) return co.hazard(age - 4, 9.0, 0.2);
 
     double shape = std::pow(mean / co.dt_sd, 2);
     double scale = mean / shape;
@@ -724,10 +722,10 @@ class Simulation {
           shape < 200 && scale < 200))
       return 0;
 
-    double prob = co.cdf(age - kMinEmergAge, shape, scale);
+    double prob = co.hazard(age - kMinEmergAge, shape, scale);
     const int last_hatch = hdate_.back();
     // FIX 6: floating-point division (the original divided integers). Not reached while
-    // last_hatch >= kMaxTime.
+    // last_hatch >= kMaxTime. (Since FIX 7 this scales the hazard rather than the daily density.)
     if (t > last_hatch)
       prob *= std::sqrt(static_cast<double>(kMaxTime - last_hatch) / (kMaxTime - t + 1));
     return prob;
@@ -747,9 +745,8 @@ class Simulation {
     if (!co.dt_fixed) update_development_time(x, c, t);
     const double prob = emergence_prob(co, t - cohort_hatch_[c], t, g_.habitat[x]);
 
-    const double n = none ? 0.0 : emerge_strain(co.larvae_prev, co.larvae, prob, co.non_emerg);
-    const double n_w =
-        none_w ? 0.0 : emerge_strain(co.larvae_w_prev, co.larvae_w, prob, co.non_emerg_w);
+    const double n = none ? 0.0 : emerge_strain(co.larvae_prev, co.larvae, prob);
+    const double n_w = none_w ? 0.0 : emerge_strain(co.larvae_w_prev, co.larvae_w, prob);
 
     co.larvae -= n;
     co.larvae_w -= n_w;
