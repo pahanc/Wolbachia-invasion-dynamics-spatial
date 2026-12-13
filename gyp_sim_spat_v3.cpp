@@ -9,6 +9,13 @@
 //   Build: g++ -O2 -std=c++17 gyp_sim_spat_v3.cpp -o gyp_sim_spat_v3 -lgsl -lgslcblas
 //   Run:   ./gyp_sim_spat_v3 < gyp_sim_spat_inits.txt
 //
+// Scenario mode: command-line options switch on random patch occupancy and male-only releases
+// into random patches, with a daily totals file (see Scenario and kUsage below), e.g.
+//   ./gyp_sim_spat_v3 --occupied 0.2 --release-frac 0.05 --seed 1 --days 300 \
+//       --summary summary.txt --no-house-output < gyp_sim_spat_inits.txt
+// analysis/suppression_sweep.sh runs the suppression sweep, and
+// analysis/summarise_suppression.py summarises it.
+//
 // Model corrections in v3 (marked FIX in the code)
 //  1. Larval numbers can no longer go negative. Emergence is worked out from yesterday's larvae
 //     but taken from today's survivors; the original capped it at yesterday's larvae, so when a
@@ -167,6 +174,67 @@ struct Outputs {
   std::ofstream adults, adults_wolb, lambda;
 };
 
+// Optional scenario mode, switched on by any command-line option (see kUsage). Without options
+// the program runs the model exactly as before. In scenario mode:
+//  * a fraction `occupied` of patches, chosen at random, have habitat (high or low quality in the
+//    ratio set by patch_probs); the rest are empty, and only occupied patches start with adults;
+//  * the central releases of infected females and males are switched off;
+//  * infected males only are released into a fraction `release_frac` of all patches, chosen at
+//    random: `males_per_release` per patch, weekly from `release_start`, `release_count` times.
+// Occupied and release patches are drawn from separate random streams seeded by `seed`, so a run
+// with release_frac = 0 is the no-release control for the same landscape.
+struct Scenario {
+  bool active = false;
+  double occupied = 1.0;
+  double release_frac = 0.0;
+  int release_start = 100;
+  int release_count = 6;
+  double males_per_release = 1000;
+  unsigned long seed = 1;
+  int last_day = kMaxTime - 1;
+  std::string summary_file;   // daily female and male totals; empty for none
+  bool house_output = true;   // write the per-house adult and lambda files
+};
+
+constexpr const char* kUsage =
+    "options (any of them switches on scenario mode):\n"
+    "  --occupied P         fraction of patches with habitat, 0-1 (default 1)\n"
+    "  --release-frac X     fraction of all patches receiving male releases, 0-1 (default 0)\n"
+    "  --release-start D    day of the first release (default 100)\n"
+    "  --releases N         number of weekly releases (default 6)\n"
+    "  --males N            infected males per patch per release (default 1000)\n"
+    "  --seed S             seed for occupied and release patches (default 1)\n"
+    "  --days D             last day simulated, at most 1099 (default 1099)\n"
+    "  --summary FILE       write daily totals of adult females and males to FILE\n"
+    "  --no-house-output    do not write the per-house adult and lambda files\n";
+
+Scenario parse_scenario(int argc, char** argv) {
+  Scenario sc;
+  auto value = [&](int& i) -> std::string {
+    if (i + 1 >= argc) throw std::runtime_error(std::string("missing value for ") + argv[i]);
+    return argv[++i];
+  };
+  for (int i = 1; i < argc; ++i) {
+    const std::string opt = argv[i];
+    sc.active = true;
+    if (opt == "--occupied") sc.occupied = std::stod(value(i));
+    else if (opt == "--release-frac") sc.release_frac = std::stod(value(i));
+    else if (opt == "--release-start") sc.release_start = std::stoi(value(i));
+    else if (opt == "--releases") sc.release_count = std::stoi(value(i));
+    else if (opt == "--males") sc.males_per_release = std::stod(value(i));
+    else if (opt == "--seed") sc.seed = std::stoul(value(i));
+    else if (opt == "--days") sc.last_day = std::stoi(value(i));
+    else if (opt == "--summary") sc.summary_file = value(i);
+    else if (opt == "--no-house-output") sc.house_output = false;
+    else throw std::runtime_error("unknown option " + opt + "\n" + kUsage);
+  }
+  if (sc.occupied < 0 || sc.occupied > 1 || sc.release_frac < 0 || sc.release_frac > 1)
+    throw std::runtime_error("--occupied and --release-frac must be between 0 and 1");
+  if (sc.last_day < 1 || sc.last_day > kMaxTime - 1)
+    throw std::runtime_error("--days must be between 1 and " + std::to_string(kMaxTime - 1));
+  return sc;
+}
+
 std::ifstream open_input(const std::string& name) {
   std::ifstream f(name);
   if (!f) throw std::runtime_error("cannot open input file '" + name + "'");
@@ -245,6 +313,7 @@ struct Landscape {
   std::vector<int> n_nbrs;
   std::vector<int> habitat;                           // Habitat of each location
   std::vector<char> release;                          // 1 if released into
+  std::vector<char> male_release;                     // 1 if males released into (scenario)
 
   int locn(int x, int y) const { return loc_at[x * kNy + y]; }
 };
@@ -271,7 +340,21 @@ std::vector<std::array<int, 2>> location_order() {
   return xy;
 }
 
-Landscape make_landscape(const Params& p, gsl_rng* rng) {
+// Picks round(fraction * kNumLocns) locations at random.
+std::vector<char> random_patches(double fraction, unsigned long seed) {
+  gsl_rng* rng = gsl_rng_alloc(gsl_rng_ranlxd1);
+  gsl_rng_set(rng, seed);
+  std::vector<int> order(kNumLocns);
+  for (int l = 0; l < kNumLocns; ++l) order[l] = l;
+  gsl_ran_shuffle(rng, order.data(), order.size(), sizeof(int));
+  gsl_rng_free(rng);
+  std::vector<char> chosen(kNumLocns, 0);
+  const long n = std::lround(fraction * kNumLocns);
+  for (long i = 0; i < n; ++i) chosen[order[i]] = 1;
+  return chosen;
+}
+
+Landscape make_landscape(const Params& p, const Scenario& sc) {
   Landscape g;
   g.xy = location_order();
   if (static_cast<int>(g.xy.size()) != kNumLocns) throw std::logic_error("bad location order");
@@ -293,21 +376,42 @@ Landscape make_landscape(const Params& p, gsl_rng* rng) {
       }
   }
 
-  // Habitat quality: one uniform draw per location, in location order.
   g.habitat.resize(kNumLocns);
-  for (int l = 0; l < kNumLocns; ++l) {
-    const double ran = gsl_ran_flat(rng, 0, 1);
-    g.habitat[l] = ran >= p.p_high ? kHigh : ran >= p.p_low ? kLow : kEmpty;
+  g.release.assign(kNumLocns, 0);
+  g.male_release.assign(kNumLocns, 0);
+
+  if (!sc.active) {
+    // Habitat quality: one uniform draw per location, in location order.
+    gsl_rng* rng = gsl_rng_alloc(gsl_rng_ranlxd1);
+    gsl_rng_set(rng, kRngSeed);
+    for (int l = 0; l < kNumLocns; ++l) {
+      const double ran = gsl_ran_flat(rng, 0, 1);
+      g.habitat[l] = ran >= p.p_high ? kHigh : ran >= p.p_low ? kLow : kEmpty;
+    }
+    gsl_rng_free(rng);
+
+    // Single central release block.
+    const double cx = 0.5 * (kNx - 1), cy = 0.5 * (kNy - 1);
+    for (int l = 0; l < kNumLocns; ++l) {
+      const int x = g.xy[l][0], y = g.xy[l][1];
+      g.release[l] = x > cx - kReleaseHalfWidth && x < cx + kReleaseHalfWidth &&
+                     y > cy - kReleaseHalfWidth && y < cy + kReleaseHalfWidth;
+    }
+    return g;
   }
 
-  // Single central release block.
-  g.release.assign(kNumLocns, 0);
-  const double cx = 0.5 * (kNx - 1), cy = 0.5 * (kNy - 1);
-  for (int l = 0; l < kNumLocns; ++l) {
-    const int x = g.xy[l][0], y = g.xy[l][1];
-    g.release[l] = x > cx - kReleaseHalfWidth && x < cx + kReleaseHalfWidth &&
-                   y > cy - kReleaseHalfWidth && y < cy + kReleaseHalfWidth;
-  }
+  // Scenario: random occupied patches, high or low quality in the patch_probs ratio
+  // (high : low = 1 - p_high : p_high - p_low), and random male release patches.
+  const std::vector<char> occupied = random_patches(sc.occupied, sc.seed);
+  const double p_high_given_occupied = (1 - p.p_high) / (1 - p.p_low);
+  gsl_rng* rng = gsl_rng_alloc(gsl_rng_ranlxd1);
+  gsl_rng_set(rng, sc.seed + 1000003);
+  for (int l = 0; l < kNumLocns; ++l)
+    g.habitat[l] = !occupied[l] ? kEmpty
+                   : gsl_rng_uniform(rng) < p_high_given_occupied ? kHigh
+                                                                  : kLow;
+  gsl_rng_free(rng);
+  g.male_release = random_patches(sc.release_frac, sc.seed + 2000003);
   return g;
 }
 
@@ -341,7 +445,8 @@ void write_landscape_files(const Landscape& g) {
   }
 
   std::ofstream release_flag = open_output("release_flag.txt");
-  for (int l = 0; l < kNumLocns; ++l) release_flag << int(g.release[l]) << '\n';
+  for (int l = 0; l < kNumLocns; ++l)
+    release_flag << int(g.release[l] || g.male_release[l]) << '\n';
 }
 
 // ===================================================================== helpers
@@ -495,13 +600,16 @@ struct Cohort {
 
 class Simulation {
  public:
-  Simulation(const Params& p, const Landscape& g, std::vector<int> hdate, Outputs& out)
+  Simulation(const Params& p, const Landscape& g, std::vector<int> hdate, Outputs& out,
+             const Scenario& sc)
       : p_(p),
         g_(g),
         out_(out),
+        sc_(sc),
         hdate_(std::move(hdate)),
         surv_wolb_(p.surv_adult - p.fit_cost),
         surv_rel_(p.surv_adult - p.fit_cost),
+        wolb_start_(sc.active ? sc.release_start : kReleaseStart),
         cohort_hatch_(hdate_.begin(), hdate_.begin() + kNumCohortSlots),
         cohorts_(static_cast<std::size_t>(kNumLocns) * kNumCohortSlots),
         emerged_(kNumLocns * kNumCohortSlots, kEmergHistory),
@@ -523,25 +631,38 @@ class Simulation {
         am_w_(kNumLocns, 0.0),
         freq_wolb_(kNumLocns, 0.0),
         disperser_(g, p.move_prob) {
-    // Start with one newly emerged female and one male per house.
-    for (int x = 0; x < kNumLocns; ++x) af_[x * kNumAges] = 1;
+    // Start with one newly emerged female and one male per house (in scenario mode, per
+    // occupied house only).
+    for (int x = 0; x < kNumLocns; ++x) {
+      const bool seeded = !sc.active || g.habitat[x] != kEmpty;
+      af_[x * kNumAges] = seeded ? 1 : 0;
+      am_[x] = seeded ? 1 : 0;
+    }
+    if (!sc.summary_file.empty()) {
+      summary_ = open_output(sc.summary_file);
+      summary_.precision(10);
+      summary_ << "day females females_wolb males males_wolb\n";
+    }
   }
 
   void run() {
-    for (int t = 1; t < kMaxTime; ++t) {
+    for (int t = 1; t <= sc_.last_day; ++t) {
       const Day d = start_day(t);
       for (int x = 0; x < kNumLocns; ++x) {
         larval_step(x, d);
         adult_step(x, d);
       }
-      if (t == kReleaseEnd) print_release_area_frequency();
-      out_.adults << '\n';
-      out_.adults_wolb << '\n';
-      out_.lambda << '\n';
+      if (t == kReleaseEnd && !sc_.active) print_release_area_frequency();
+      if (sc_.house_output) {
+        out_.adults << '\n';
+        out_.adults_wolb << '\n';
+        out_.lambda << '\n';
+      }
+      if (summary_.is_open()) write_daily_totals(t);
       disperse(t);
       age_histories();
     }
-    print_release_area_frequency();
+    if (!sc_.active) print_release_area_frequency();
     std::cout << "larvae still developing when their cohort slot was reused: " << larvae_discarded_
               << " (" << 100 * larvae_discarded_ / larvae_hatched_ << "% of " << larvae_hatched_
               << " hatched)" << std::endl;
@@ -553,18 +674,26 @@ class Simulation {
     bool hatch;          // a new cohort hatches today
     int slot;            // its cohort slot
     int lag_gravid;      // pupation -> gravid lag (tlagg)
-    bool release;        // infected adults are released today
+    bool release;        // infected adults are released today (default mode)
+    bool male_release;   // infected males are released today (scenario mode)
   };
 
   Day start_day(int t) {
-    Day d{t, false, -1, t <= hdate_[2] ? 5 : 6, false};  // faster oviposition for the first cohorts
+    Day d{t, false, -1, t <= hdate_[2] ? 5 : 6, false, false};  // faster oviposition for the first cohorts
     if (t == hdate_.at(cohorts_hatched_)) {
       d.hatch = true;
       d.slot = cohorts_hatched_ % kNumCohortSlots;
       cohort_hatch_[d.slot] = t;
       ++cohorts_hatched_;
     }
-    d.release = t >= kReleaseStart && t < kReleaseEnd && (t - kReleaseStart) % kReleaseInterval == 0;
+    if (!sc_.active) {
+      d.release =
+          t >= kReleaseStart && t < kReleaseEnd && (t - kReleaseStart) % kReleaseInterval == 0;
+    } else {
+      const int since = t - sc_.release_start;
+      d.male_release = sc_.release_frac > 0 && since >= 0 && since % kReleaseInterval == 0 &&
+                       since / kReleaseInterval < sc_.release_count;
+    }
     std::cout << "time1 " << t << " cohort " << cohorts_hatched_ - 1 << '\n';
     return d;
   }
@@ -637,7 +766,7 @@ class Simulation {
     // Eggs laid kLagHatch days ago by resident, immigrant and released females.
     double hatch = 0, hatch_w = 0;
     if (d.t > kLagHatch + d.lag_gravid) {
-      out_.lambda << kLambda[lc] << " ";
+      if (sc_.house_output) out_.lambda << kLambda[lc] << " ";
       const double own = kLambda[lc];
       const double ovi = ovi_.at(x, kLagHatch), ovi_w = ovi_w_.at(x, kLagHatch),
                    ovi_rel = ovi_rel_.at(x, kLagHatch);
@@ -800,7 +929,7 @@ class Simulation {
     am_w_[x] *= sw;
 
     // Released infected females.
-    if (d.t > kReleaseStart) {
+    if (d.t > wolb_start_) {
       for (int i = kNumAges - 1; i > 0; --i) af_rel[i] = af_rel[i - 1] * sr;
       af_rel[0] = 0;
       ovi_rel_.at(x, 0) = ovi_rel_.at(x, 1) * sr;
@@ -810,13 +939,16 @@ class Simulation {
       af_rel[0] = 0.5 * p_.release_size * p_.rel_mod;
       am_w_[x] += 0.5 * p_.release_size * p_.rel_mod;
     }
+    if (d.male_release && g_.male_release[x]) am_w_[x] += sc_.males_per_release;
 
     am_[x] += 0.5 * pu[2];
     am_w_[x] += 0.5 * pw[2];
     freq_wolb_[x] = am_w_[x] > 0 ? am_w_[x] / (am_[x] + am_w_[x]) : 0;
 
-    out_.adults << am_[x] << " ";
-    out_.adults_wolb << am_w_[x] << " ";
+    if (sc_.house_output) {
+      out_.adults << am_[x] << " ";
+      out_.adults_wolb << am_w_[x] << " ";
+    }
 
     if (d.t == kReleaseEnd && g_.release[x]) {
       release_area_total_ += am_[x] + am_w_[x];
@@ -824,8 +956,34 @@ class Simulation {
     }
   }
 
+  // Total adult females (uninfected, infected) and males over the landscape, written after the
+  // day's adult step and before dispersal (which does not change totals).
+  void write_daily_totals(int t) {
+    double f = 0, f_w = 0, m = 0, m_w = 0;
+    for (int x = 0; x < kNumLocns; ++x) {
+      for (int i = 0; i < kNumAges; ++i) {
+        f += af_[x * kNumAges + i];
+        f_w += af_w_[x * kNumAges + i] + af_rel_[x * kNumAges + i];
+      }
+      f += ovi_.at(x, 0);
+      f_w += ovi_w_.at(x, 0) + ovi_rel_.at(x, 0);
+      for (int c = 0; c < kNumClasses; ++c) {
+        const int r = x * kNumClasses + c;
+        for (int i = 0; i < kNumAges; ++i) {
+          f += af_imm_[r * kNumAges + i];
+          f_w += af_w_imm_[r * kNumAges + i];
+        }
+        f += ovi_imm_.at(r, 0);
+        f_w += ovi_w_imm_.at(r, 0);
+      }
+      m += am_[x];
+      m_w += am_w_[x];
+    }
+    summary_ << t << ' ' << f << ' ' << f_w << ' ' << m << ' ' << m_w << '\n';
+  }
+
   void disperse(int t) {
-    const bool wolb = t > kReleaseStart;
+    const bool wolb = t > wolb_start_;
     auto& dsp = disperser_;
     const auto& lc = lambda_class_;
 
@@ -873,8 +1031,11 @@ class Simulation {
   const Params& p_;
   const Landscape& g_;
   Outputs& out_;
+  const Scenario& sc_;
   const std::vector<int> hdate_;
   const double surv_wolb_, surv_rel_;  // daily survival of infected and released adults
+  const int wolb_start_;               // infected adults age and disperse after this day
+  std::ofstream summary_;              // daily totals (scenario mode)
 
   int cohorts_hatched_ = 0;
   std::vector<int> cohort_hatch_;      // hatch date of the cohort in each slot
@@ -903,20 +1064,18 @@ class Simulation {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    const Scenario scenario = parse_scenario(argc, argv);
     Params params;
     Outputs out;
     std::vector<int> hdate;
     read_inputs(std::cin, params, out, hdate);
 
-    gsl_rng* rng = gsl_rng_alloc(gsl_rng_ranlxd1);
-    gsl_rng_set(rng, kRngSeed);
-    const Landscape landscape = make_landscape(params, rng);
-    gsl_rng_free(rng);
+    const Landscape landscape = make_landscape(params, scenario);
     write_landscape_files(landscape);
 
-    Simulation sim(params, landscape, std::move(hdate), out);
+    Simulation sim(params, landscape, std::move(hdate), out, scenario);
     sim.run();
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << std::endl;
