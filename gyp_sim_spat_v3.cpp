@@ -11,8 +11,9 @@
 //
 // Scenario mode: command-line options switch on random patch occupancy and male-only releases
 // into random patches, with a daily totals file (see Scenario and kUsage below), e.g.
-//   ./gyp_sim_spat_v3 --occupied 0.2 --release-frac 0.05 --seed 1 --days 300 \
+//   ./gyp_sim_spat_v3 --occupied 0.2 --release-frac 0.05 --seed 1 --days 300
 //       --summary summary.txt --no-house-output < gyp_sim_spat_inits.txt
+// (one command line).
 // analysis/suppression_sweep.sh runs the suppression sweep, and
 // analysis/summarise_suppression.py summarises it.
 //
@@ -447,6 +448,10 @@ void write_landscape_files(const Landscape& g) {
   std::ofstream release_flag = open_output("release_flag.txt");
   for (int l = 0; l < kNumLocns; ++l)
     release_flag << int(g.release[l] || g.male_release[l]) << '\n';
+
+  // Habitat of each location, in location order: 0 empty, 1 low quality, 2 high quality.
+  std::ofstream habitat = open_output("habitat.txt");
+  for (int l = 0; l < kNumLocns; ++l) habitat << int(g.habitat[l]) << '\n';
 }
 
 // ===================================================================== helpers
