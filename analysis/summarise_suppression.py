@@ -23,14 +23,17 @@ from collections import defaultdict
 
 
 def read_females(path):
-    days, females = [], []
+    """Days, total adult females, and the first day with infected males (None if never)."""
+    days, females, first_release = [], [], None
     with open(path) as f:
         next(f)
         for line in f:
-            day, fem, fem_w, *_ = line.split()
+            day, fem, fem_w, _, males_w = line.split()
             days.append(int(day))
             females.append(float(fem) + float(fem_w))
-    return days, females
+            if first_release is None and float(males_w) > 0:
+                first_release = int(day)
+    return days, females, first_release
 
 
 def main():
@@ -47,22 +50,23 @@ def main():
 
     # Day the control's adult females first fall below one, or None if it persists.
     extinct_day = {}
-    for (p, x, s), (days, fem) in runs.items():
+    for (p, x, s), (days, fem, _) in runs.items():
         if x == 0:
             extinct_day[(p, s)] = next((d for d, f in zip(days, fem) if f < 1), None)
 
     rows = []
-    for (p, x, s), (days, fem) in sorted(runs.items()):
+    for (p, x, s), (days, fem, release_day) in sorted(runs.items()):
         if x == 0 or (p, 0.0, s) not in runs:
             continue
-        _, ctrl = runs[(p, 0.0, s)]
+        _, ctrl, _ = runs[(p, 0.0, s)]
         supp = [1 - f / c if c > 0 else 0.0 for f, c in zip(fem, ctrl)]
         best = max(range(len(supp)), key=supp.__getitem__)
         rows.append({
             "P": p, "X": x, "seed": s,
             "viable_control": "no" if extinct_day[(p, s)] is not None else "yes",
             "release_patches": round(x * 10201),
-            "control_females_day100": round(ctrl[99]),
+            "release_start": release_day,
+            "control_females_at_release": round(ctrl[days.index(release_day)]),
             "peak_suppression": round(supp[best], 4),
             "peak_day": days[best],
             "days_at_or_above_threshold": sum(v >= threshold for v in supp),
